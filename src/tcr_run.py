@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import argparse
+from functools import partial
 import numpy as np
 import pandas as pd
 import tcr_core as tcr
@@ -11,7 +12,7 @@ from tcr_core import (
     early_params_from_args, r_s_reference, chi2_theta_star,
     H_LCDM, H_TCR_obs, H0_LCDM,
     read_bao_consensus, chi2_BAO, chi2_SN_fullcov, chi2_CC, load_sn_cov_auto,
-    chi2_CC_fullcov_from_files
+    prepare_CC_fullcov
 )
 
 def parse_list_of_floats(s):
@@ -82,9 +83,9 @@ def build_arg_parser():
                     help="Lista valori per H0-tcr (es: 60,62,64,66,67.4)")
     
     ap.add_argument("--cc-mode", choices=["diag","fullcov"], default="diag",
-                    help="Usa covarianza completa per CC se 'fullcov' e se --cc-cov-tab è fornito.")
+                    help="Con fullcov usa la matrice di covarianza completa dei cronometri.")
     ap.add_argument("--cc-cov-tab", default=None,
-                    help="Percorso a HzTable_MM_*.dat oppure a una matrice NxN di covarianza sistematica per CC.")
+                    help="Tabella MM20 o matrice sistematica NxN in ordine di catalogo. Con fullcov il default è data_MM20.dat accanto a --cc.")
 
 
     # i/o
@@ -110,7 +111,7 @@ def build_models_and_data(args, rs_ref_LCDM, rs_ref_TCR, pars_early, args_LCDM, 
     H_TCR_f  = lambda z: H_TCR_obs(z, args.okeff, args.zt, args.beta, args.A, args.p)
     return rows_bao, Cinv_bao, Csn, chi2_cmb_LCDM, chi2_cmb_TCR, H_LCDM_f, H_TCR_f
 
-def one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L, chi2_cmb_T, H_LCDM_f, H_TCR_f):
+def one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L, chi2_cmb_T, H_LCDM_f, H_TCR_f, cc_chi2):
     
     rows_bao, Cbao = read_bao_consensus(args.bao_results, args.bao_cov)
     Cinv_bao = np.linalg.inv(Cbao)
@@ -125,13 +126,8 @@ def one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L,
     chi2_sn_L,_,dmu_L = chi2_SN_fullcov(args.sn, Csn, H_LCDM_f, 0.0, H0_LCDM)
     chi2_sn_T,_,dmu_T = chi2_SN_fullcov(args.sn, Csn, H_TCR_f, args.okeff, args.H0_tcr)
 
-    # --- QUI: scelta CC diagonale vs covarianza piena ---
-    if args.cc_mode == "fullcov" and args.cc_cov_tab is not None:
-        chi2_cc_L,_ = chi2_CC_fullcov_from_files(args.cc, args.cc_cov_tab, H_LCDM_f)
-        chi2_cc_T,_ = chi2_CC_fullcov_from_files(args.cc, args.cc_cov_tab, H_TCR_f)
-    else:
-        chi2_cc_L,_ = chi2_CC(args.cc, H_LCDM_f)
-        chi2_cc_T,_ = chi2_CC(args.cc, H_TCR_f)
+    chi2_cc_L, _ = cc_chi2(H_LCDM_f)
+    chi2_cc_T, _ = cc_chi2(H_TCR_f)
 
     #tot_L = chi2_cmb_L + chi2_bao_L + chi2_sn_L + chi2_cc_L
     #tot_T = chi2_cmb_T + chi2_bao_T + chi2_sn_T + chi2_cc_T
@@ -153,6 +149,13 @@ def one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L,
 def main():
     ap = build_arg_parser()
     args = ap.parse_args()
+    if args.cc_mode == "fullcov":
+        try:
+            cc_chi2 = prepare_CC_fullcov(args.cc, args.cc_cov_tab)
+        except (OSError, ValueError) as exc:
+            ap.error(f"--cc-mode fullcov: {exc}")
+    else:
+        cc_chi2 = partial(chi2_CC, args.cc)
 
     # 1) r_s per TCR dall'early corrente  ← (DEVE venire prima!)
     rs_ref_TCR, pars_early = compute_rs(args)
@@ -194,7 +197,7 @@ def main():
                 # set late params
                 tcr.set_tcr_late_params(H0=H, Om=OM)
                 # eval
-                s = one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L, chi2_cmb_T, H_LCDM_f, H_TCR_f)
+                s = one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L, chi2_cmb_T, H_LCDM_f, H_TCR_f, cc_chi2)
                 # pick TCR row
                 row = s[s["Model"]=="TCR"].iloc[0].to_dict()
                 row.update({"Om_late": OM, "H0_tcr": H})
@@ -245,7 +248,7 @@ def main():
         Om_from_early = args.Om_late
     tcr.set_tcr_late_params(H0=args.H0_tcr, Om=Om_from_early)
 
-    summary = one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L, chi2_cmb_T, H_LCDM_f, H_TCR_f)
+    summary = one_eval(args, rs_ref_LCDM, rs_ref_TCR, rows_bao, Cinv_bao, Csn, chi2_cmb_L, chi2_cmb_T, H_LCDM_f, H_TCR_f, cc_chi2)
     summary.to_csv(args.out, index=False)
     print(f"[OK] CSV scritto: {args.out}")
 

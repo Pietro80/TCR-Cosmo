@@ -17,6 +17,7 @@ Output PNG salvati nella stessa cartella:
 - plot_tcr_chi2_heatmap_light.png
 - plot_tcr_chi2_contours_light.png
 """
+import argparse
 import os
 import numpy as np
 import pandas as pd
@@ -24,21 +25,17 @@ import matplotlib.pyplot as plt
 from types import SimpleNamespace
 
 import tcr_core as tcr
+from tcr_plot_cli import parse_plot_args
 
 # ---------- Percorsi (stessa cartella dello script) ----------
 BASE = os.path.dirname(os.path.abspath(__file__))
 PATH_SN      = os.path.join(BASE, "Pantheon+SH0ES.dat")
 PATH_SN_COV  = os.path.join(BASE, "Pantheon+SH0ES_STAT+SYS.cov")
-PATH_CC      = os.path.join(BASE, "data_MM20.dat")
-PATH_CC_TAB  = os.path.join(BASE, "HzTable_MM_BC03.dat")
+PATH_CC      = os.path.join(BASE, "HzTable_MM_BC03.dat")
 PATH_BAO_RES = os.path.join(BASE, "BAO_consensus_results_dM_Hz.txt")
 PATH_BAO_COV = os.path.join(BASE, "BAO_consensus_covtot_dM_Hz.txt")
 
 # ---------- Parametri di lavoro (modificabili) ----------
-# Late-time TCR (per le curve e la griglia)
-OM_LATE = 0.295
-H0_TCR  = 66.8
-
 # Griglia per heatmap/contours (Ωm, H0)
 OM_GRID = np.linspace(0.28, 0.32, 9)
 H0_GRID = np.arange(62, 69)
@@ -113,7 +110,7 @@ def figure_sn(H_LCDM_f, H_TCR_f):
         return np.array([5*np.log10((1+zz)*tcr.D_M(zz, H_func, Ok, H0)*1e6/10.0) for zz in zv])
 
     mu_LCDM = mu_theory(z, H_LCDM_f, 0.0, tcr.H0_LCDM)
-    mu_TCR  = mu_theory(z, H_TCR_f,  tcr.Ok_eff_star, H0_TCR)
+    mu_TCR  = mu_theory(z, H_TCR_f,  tcr.Ok_eff_star, tcr.H0_b)
 
     # Hubble diagram con colori distinti
     plt.figure()
@@ -143,39 +140,19 @@ def figure_sn(H_LCDM_f, H_TCR_f):
 
 # ---------- Figure: CC ----------
 
-def _read_cc_points_flexible():
-    """
-    Ritorna (z, H, sigma) leggendo:
-    - prima prova con data_MM20.dat (formato atteso: z, H, sigma);
-    - se i valori non sembrano H(z) realistici, ripiega su HzTable_MM_BC03.dat
-      leggendo le prime 3 colonne (z, Hz, errHz).
-    """
-    try:
-        z, H, sig = tcr.load_CC_data_MM20(PATH_CC)
-        # Heuristica: se H mediano < 10 (sospetto) o rapporto sig/H > 1,
-        # probabilmente non è il file giusto → fallback
-        import numpy as _np
-        medH = float(_np.nanmedian(H))
-        medRatio = float(_np.nanmedian(_np.abs(sig) / _np.clip(_np.abs(H), 1e-6, None)))
-        if medH < 10.0 or medRatio > 1.0:
-            raise RuntimeError("PATH_CC non sembra contenere H(z). Fallback a HzTable_MM_BC03.dat")
-        return z, H, sig
-    except Exception:
-        # Fallback: usa HzTable_MM_BC03.dat (z, Hz, errHz) separato da virgole
-        import pandas as _pd
-        cc = _pd.read_csv(PATH_CC_TAB, comment="#", engine="python",
-                          sep=",", header=None, usecols=[0,1,2],
-                          names=["z","H","sigma"])
-        return cc["z"].values, cc["H"].values, cc["sigma"].values
-
-
-def figure_cc(H_LCDM_f, H_TCR_f):
-    z_cc, Hobs, sig_stat = _read_cc_points_flexible()
+def figure_cc(H_LCDM_f, H_TCR_f, cc_mode="fullcov", cc_path=PATH_CC, cc_cov_tab=None):
+    if cc_mode == "fullcov":
+        z_cc, Hobs, covariance = tcr.load_CC_full_covariance(cc_path, cc_cov_tab)
+        errors = np.sqrt(np.diag(covariance))
+    elif cc_mode == "diag":
+        z_cc, Hobs, errors = tcr.load_CC_data_MM20(cc_path)
+    else:
+        raise ValueError(f"Modalità CC sconosciuta: {cc_mode}")
     zz = np.linspace(0.0, 2.1, 400)
     H_LCDM = np.array([H_LCDM_f(zi) for zi in zz])
     H_TCR  = np.array([H_TCR_f(zi)  for zi in zz])
     plt.figure()
-    plt.errorbar(z_cc, Hobs, yerr=sig_stat, fmt="o", ms=4, label="CC data")
+    plt.errorbar(z_cc, Hobs, yerr=errors, fmt="o", ms=4, label=f"CC data (1σ, {cc_mode})")
     plt.plot(zz, H_LCDM, label="LCDM"); plt.plot(zz, H_TCR,  label="TCR")
     plt.xlabel("z"); plt.ylabel("H(z) [km/s/Mpc]"); plt.legend(); plt.tight_layout()
     plt.savefig(os.path.join(BASE,"plot_cc_Hz.png"), dpi=160); plt.close()
@@ -202,7 +179,7 @@ def figure_bao(rs_ref_LCDM, rs_ref_TCR, H_LCDM_f, H_TCR_f):
         return np.array(v_dm), np.array(v_hz)
 
     ydm_LCDM, yhz_LCDM = pred_dm_hz(rows_bao, H_LCDM_f, 0.0, tcr.H0_LCDM, rs_ref_LCDM)
-    ydm_TCR,  yhz_TCR  = pred_dm_hz(rows_bao, H_TCR_f,  tcr.Ok_eff_star, H0_TCR, rs_ref_TCR)
+    ydm_TCR,  yhz_TCR  = pred_dm_hz(rows_bao, H_TCR_f,  tcr.Ok_eff_star, tcr.H0_b, rs_ref_TCR)
 
     # dM con barre d'errore
     plt.figure()
@@ -223,8 +200,12 @@ def figure_bao(rs_ref_LCDM, rs_ref_TCR, H_LCDM_f, H_TCR_f):
     plt.savefig(os.path.join(BASE, "plot_bao_Hz.png"), dpi=160); plt.close()
 
 def main():
-    # imposta parametri late-time per TCR
-    tcr.set_tcr_late_params(H0=H0_TCR, Om=OM_LATE)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cc-mode", choices=("diag", "fullcov"), default="fullcov",
+                        help="Incertezze dei cronometri da mostrare (default: fullcov).")
+    parser.add_argument("--cc", default=PATH_CC, help="Catalogo delle misure dei cronometri.")
+    parser.add_argument("--cc-cov-tab", help="Tabella MM20 o matrice sistematica, come nel fit.")
+    args = parse_plot_args(parser)
 
     # funzioni H(z)
     H_LCDM_f, H_TCR_f = get_models()
@@ -237,8 +218,8 @@ def main():
     rs_TCR, _ = compute_rs_from_args(args_early_TCR)
 
     # figure
+    figure_cc(H_LCDM_f, H_TCR_f, args.cc_mode, args.cc, args.cc_cov_tab)
     figure_sn(H_LCDM_f, H_TCR_f)
-    figure_cc(H_LCDM_f, H_TCR_f)
     figure_bao(rs_LCDM, rs_TCR, H_LCDM_f, H_TCR_f)
 
     print("[OK] Figure salvate in", BASE)

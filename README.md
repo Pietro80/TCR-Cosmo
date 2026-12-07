@@ -44,7 +44,13 @@
 
 ## Run scripts
 
-Main:
+Run the commands below from `src/`. Place the observational data files listed above in that directory for the main run and `plot_results.py`.
+
+```bash
+cd src
+```
+
+### Main run
 
 ```bash
 python3 tcr_run.py \
@@ -60,15 +66,27 @@ python3 tcr_run.py \
   --show
 ```
 
-Generate plots:
+### Generate plots
+
+Every plotting script accepts the same two late-time TCR options as the main run. Pass either option on its own or both together. To reproduce a specific run, pass the values used in that run.
+
+| Option | Meaning | Plot default |
+| --- | --- | --- |
+| `--Om-late` | Late-time matter density parameter Ωₘ | 0.295 |
+| `--H0-tcr` | H₀ of the bare TCR model in km/s/Mpc | 66.8 |
 
 ```bash
-python3 plot_results.py
-python3 plot_gamma.py
-python3 plot_Tz.py
-python3 plot_H0z.py
-python3 plot_Hz_TCR_LCDM_z0_z3.py
+python3 plot_results.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_Hz_TCR_LCDM_z0_z3.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_Hz_TCR_LCDM_z0_z40.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_H0z.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_Tz.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_gamma.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_gamma_contributions.py --Om-late 0.295 --H0-tcr 66.8
+python3 plot_gamma_resultant.py --Om-late 0.295 --H0-tcr 66.8
 ```
+
+The scripts save their PNG files in `src/` by default. Both parameters enter the TCR expansion history H(z) and its distance predictions. H₀ also scales the H₀ · T(z) curve. In the current model, T(z), γ(z), its derivative and its individual contributions are independent of both parameters.
 
 ## What it does / what it doesn’t do
 

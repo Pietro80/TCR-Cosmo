@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 
 import math
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import integrate, linalg
 from scipy.special import expit
 from astropy import units as u
 from astropy import constants as const
-import io, re
 
 # =========================================================
 # Constants
@@ -20,54 +20,6 @@ r_d_fid = 147.09      # Mpc (valore fiduciale per scaling BAO)
 def omega_gamma_from_T(Tcmb=Tcmb):
     return 2.469e-5*(Tcmb/2.7255)**4
 
-
-# =========================================================
-# Utility for loading numeric text files
-# =========================================================
-def _load_txt_flexible(path):
-    """Robust loader for text files with mixed separators (spaces/commas).
-    - Ignores empty lines or lines commented with '#'
-    - Uses pandas with sep r"[,\s]+" to handle commas and spaces
-    - Converts to numeric, sets non-numeric tokens (e.g. 'Moresco') to NaN,
-      then drops completely NaN columns/rows.
-    - Manual fallback if pandas fails.
-    """
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        raw = [ln for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
-
-    try:
-        df = pd.read_csv(
-            io.StringIO("".join(raw)),
-            sep=r"[,\s]+",          # <— differenza chiave: gestisce spazi O virgole
-            engine="python",
-            header=None
-        )
-        # force numeric, discard text
-        df = df.apply(pd.to_numeric, errors="coerce")
-        # drop columns entirely NaN (e.g. columns with only discarded strings)
-        df = df.dropna(axis=1, how="all")
-        # drop rows entirely NaN (empty rows after conversion)
-        df = df.dropna(axis=0, how="all")
-        arr = df.values
-        # if still empty, fallback
-        if arr.size > 0:
-            return arr.astype(float)
-    except Exception:
-        pass
-
-    # Ultra-robust manual fallback
-    rows = []
-    for ln in raw:
-        toks = re.split(r"[,\s]+", ln.strip())
-        vals = []
-        for t in toks:
-            try:
-                vals.append(float(t))
-            except ValueError:
-                continue
-        if vals:
-            rows.append(vals)
-    return np.array(rows, dtype=float)
 
 # =========================================================
 # Arguments and EARLY parameters
@@ -245,117 +197,67 @@ def H_early_dispatch(z, args, pars):
 # Loading Cosmic Chronometers dataset (MM20)
 # =========================================================
 def load_CC_data_MM20(data_path):
-    """
-    data_MM20.dat expected with >=3 columns: z, H(z), sigma_stat (in km/s/Mpc or %).
-    Returns (z, H_obs, sigma_stat_abs).
-    """
-    arr = _load_txt_flexible(data_path)
-    if arr.shape[1] < 3:
-        raise ValueError("data_MM20.dat: mi aspetto almeno 3 colonne (z, H, sigma_stat).")
-    z  = arr[:,0].astype(float)
-    H  = arr[:,1].astype(float)
-    s3 = arr[:,2].astype(float)
-
-    # Robust heuristic: if 3rd column looks like percentage, convert → absolute
-    # (es. valori tipici pochi unità e s3/H << 1)
-    med_val   = float(np.nanmedian(s3))
-    med_ratio = float(np.nanmedian(s3 / np.clip(H, 1e-6, None)))
-    looks_percent = (med_val < 50.0) and (med_ratio < 0.5)
-    sigma_abs = (s3*0.01*H) if looks_percent else s3
-
-    # Avoid pathological zeros/underestimates
-    sigma_abs = np.clip(sigma_abs, 1e-3, None)
-    return z, H, sigma_abs
+    """Read z, H(z) and its absolute error (km/s/Mpc) from the CC catalogue."""
+    with open(data_path, encoding="utf-8") as data:
+        rows = (line.replace(",", " ") for line in data)
+        values = np.loadtxt(rows, usecols=(0, 1, 2), ndmin=2)
+    if not values.size or not np.isfinite(values).all() or np.any(values[:, 2] <= 0):
+        raise ValueError(f"{data_path}: attesi z, H ed errHz finiti, con errHz positivo.")
+    return tuple(values.T)
 
 
-# =========================================================
-# χ² of cosmic chronometers with full covariance
-# =========================================================
+def load_CC_full_covariance(cc_data_path, cc_table_path=None):
+    """Read observations and build the total CC covariance in catalogue order."""
+    z, Hobs, errHz = load_CC_data_MM20(cc_data_path)
+    if cc_table_path is None:
+        cc_table_path = Path(cc_data_path).with_name("data_MM20.dat")
+
+    with open(cc_table_path, encoding="utf-8") as data:
+        lines = [line.replace(",", " ") for line in data]
+    mm20_header = ["z", "imf", "stlib", "mod", "mod_ooo"]
+    is_mm20 = any(line.strip().removeprefix("#").lower().split() == mm20_header
+                  for line in lines if line.lstrip().startswith("#"))
+    values = np.loadtxt(lines, ndmin=2)
+    if not values.size or not np.isfinite(values).all():
+        raise ValueError(f"{cc_table_path}: dati di covarianza CC vuoti o non finiti.")
+
+    if values.shape == (len(z), len(z)) and not is_mm20:
+        # --cc-cov-tab accepts an additive systematic matrix in (km/s/Mpc)^2.
+        if not np.allclose(values, values.T, rtol=1e-10, atol=1e-12):
+            raise ValueError(f"{cc_table_path}: matrice sistematica CC non simmetrica.")
+        systematic = values
+    else:
+        if (values.shape[1] != 5 or (values.shape[0] == 5 and not is_mm20)
+                or np.any(np.diff(values[:, 0]) <= 0)):
+            raise ValueError(f"{cc_table_path}: attesa tabella MM20 (z, IMF, stlib, mod, mod_ooo)"
+                             f" o matrice sistematica {len(z)} x {len(z)}.")
+        # Moresco's CC_covariance notebook uses IMF and outlier-excluded SPS.
+        # np.interp retains the endpoint percentages beyond the tabulated range.
+        zmod, imf, _, _, mod_ooo = values.T
+        v_imf = Hobs * (np.interp(z, zmod, imf) / 100)
+        v_sps = Hobs * (np.interp(z, zmod, mod_ooo) / 100)
+        systematic = np.outer(v_imf, v_imf) + np.outer(v_sps, v_sps)
+
+    return z, Hobs, np.diag(errHz**2) + systematic
+
+
+def prepare_CC_fullcov(cc_data_path, cc_table_path=None):
+    """Factor the CC covariance once for all models evaluated in a run."""
+    z, Hobs, covariance = load_CC_full_covariance(cc_data_path, cc_table_path)
+    try:
+        factor = linalg.cho_factor(covariance, lower=True)
+    except linalg.LinAlgError as exc:
+        raise ValueError("La matrice di covarianza totale CC deve essere definita positiva.") from exc
+    def evaluate(H_func):
+        residual = np.array([H_func(zi) for zi in z]) - Hobs
+        return float(residual @ linalg.cho_solve(factor, residual)), len(z)
+
+    return evaluate
+
+
 def chi2_CC_fullcov_from_files(cc_data_path, cc_table_path, H_func):
-    """
-    χ² CC usando C = C_stat + C_sys.
-    - cc_data_path = data_MM20.dat
-    - cc_table_path = HzTable_MM_BC03.dat (o matrice NxN già pronta)
-    """
-    z, Hobs, sig_stat = load_CC_data_MM20(cc_data_path)
-    N = len(z)
-    Cstat = np.diag(sig_stat**2)
-    # PASS z as reference for alignment
-    Csys  = load_CC_cov_or_table(cc_table_path, N, z_ref=z)
-    C = Cstat + Csys
+    return prepare_CC_fullcov(cc_data_path, cc_table_path)(H_func)
 
-    Hth = np.array([H_func(zz) for zz in z])
-    d = Hth - Hobs
-
-    cho = linalg.cho_factor(C, lower=True, check_finite=False)
-    alpha = linalg.cho_solve(cho, d, check_finite=False)
-    chi2 = float(d @ alpha)
-    return chi2, N
-
-# =========================================================
-# Build systematic covariance matrix for CC
-# =========================================================
-def load_CC_cov_or_table(table_path, N_expected, z_ref=None, z_tol=5e-2):
-    """
-    Costruisce la covarianza sistematica per i CC.
-    - Se il file è NxN: la ritorna direttamente.
-    - Altrimenti assume tabella per-punto: [z, H, sigma_stat, comp1, comp2, ...].
-      Each 'compk' is a systematic per-point contribution (often in % of H).
-      Model: each component is 100% correlated between redshifts ⇒
-               C_sys = Σ_k (v_k v_k^T), con v_k i vettori (assoluti) per componente k.
-    """
-    arr = _load_txt_flexible(table_path)
-
-    # Case 1: full covariance already prepared NxN
-    if arr.ndim == 2 and arr.shape[0] == arr.shape[1] == N_expected:
-        return arr.astype(float)
-
-    # Case 2: per-point table
-    if arr.size == 0 or arr.ndim != 2 or arr.shape[1] < 3:
-        return np.zeros((N_expected, N_expected), dtype=float)
-
-    z_tab = arr[:, 0].astype(float)
-    H_tab = arr[:, 1].astype(float)
-
-    # Componenti sistematiche: dalla quarta colonna in poi
-    comps = arr[:, 3:] if arr.shape[1] > 3 else np.zeros((arr.shape[0], 0))
-    M = comps.shape[1]
-
-    # If no components, no systematics
-    if M == 0:
-        return np.zeros((N_expected, N_expected), dtype=float)
-
-    # Decide se i comps sono percentuali (tipico) o assoluti
-    # Robust heuristic: if median(comp) < 50 and comp/H median < 0.5 ⇒ % of H
-    med_comp = float(np.nanmedian(comps))
-    ratio_med = float(np.nanmedian(comps / np.clip(H_tab[:, None], 1e-6, None)))
-    comps_are_percent = (med_comp < 50.0) and (ratio_med < 0.5)
-
-    # Matching ai redshift dei CC
-    if z_ref is None:
-        # without z_ref cannot realign: fallback to null diagonal
-        return np.zeros((N_expected, N_expected), dtype=float)
-
-    z_ref = np.asarray(z_ref, dtype=float)
-
-    # Build vectors v_k (size N_expected) for each component k
-    V = np.zeros((N_expected, M), dtype=float)
-    for i, z0 in enumerate(z_ref):
-        j = np.argmin(np.abs(z_tab - z0))
-        if abs(z_tab[j] - z0) <= z_tol:
-            if M > 0:
-                if comps_are_percent:
-                    # % di H → assoluto per ciascun componente
-                    V[i, :] = (comps[j, :] * 0.01) * H_tab[j]
-                else:
-                    # già in km/s/Mpc
-                    V[i, :] = comps[j, :]
-        # otherwise row remains zero (conservative)
-
-    # Full C_sys = sum of rank-1 (outer product) per component
-    # equivalent to: C_sys = V @ V^T
-    Csys = V @ V.T
-    return Csys
 
 # Early comoving distance and sound horizon (USING the dispatcher!)
 def comoving_distance_early(z, args, pars):
@@ -482,7 +384,7 @@ def dgamma_dz(z, Ok_eff, zt_mix, beta_mix, A, p, eps_rel=1e-4):
 def H_TCR_obs(z, Ok_eff, zt_mix, beta_mix, A, p, den_floor=1e-4):
     gam = gamma_of_z(z, Ok_eff, zt_mix, beta_mix, A, p)
     dgam = dgamma_dz(z, Ok_eff, zt_mix, beta_mix, A, p)
-    den = 1.0 + (1.0+z)*dgam
+    den = 1.0 + (1.0 + z) * (dgam / gam)
     if den <= den_floor:
         den = den_floor
     return gam*H_bare(z, Ok_eff)/den

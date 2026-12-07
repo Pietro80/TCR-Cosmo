@@ -126,7 +126,7 @@ def dgamma_dz_fallback(z, Ok_eff, zt_mix, beta_mix, A, p, eps_rel=1e-4):
 def H_TCR_obs_fallback(z, Ok_eff, zt_mix, beta_mix, A, p, den_floor=1e-4):
     gam = gamma_of_z_fallback(z, Ok_eff, zt_mix, beta_mix, A, p)
     dgam = dgamma_dz_fallback(z, Ok_eff, zt_mix, beta_mix, A, p)
-    den = 1.0 + (1.0 + z) * dgam
+    den = 1.0 + (1.0 + z) * (dgam / gam)
     if den <= den_floor:
         den = den_floor
     return gam * H_bare(z, Ok_eff) / den
